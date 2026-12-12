@@ -16,7 +16,8 @@ out
 .run/
 
 # gradle
-build
+/build/
+buildSrc/build/
 .gradle
 
 # other
@@ -42,7 +43,8 @@ logs/
 # ---------- 本二创补充 ----------
 # 本地构建产物 / 反编译中间物
 .mixin.out/
-build/
+/build/
+buildSrc/build/
 
 # 第三方 Mod jar 不在源码仓库分发（体积大且各有独立许可）
 libs/*.jar

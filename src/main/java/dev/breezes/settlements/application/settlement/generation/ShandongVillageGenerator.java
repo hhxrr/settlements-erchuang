@@ -34,6 +34,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ShandongVillageGenerator {
 
     private static final Set<String> GENERATED = ConcurrentHashMap.newKeySet();
+    /** 演示录制开关：铁路/建筑演示执行时置 true，避免整村重建队列注入干扰镜头。 */
+    public static volatile boolean suppressGeneration = false;
     private static final int CHECK_INTERVAL = 40;
     private static final int SEARCH_RADIUS = 128;
     private static int ticks = 0;
@@ -43,6 +45,9 @@ public final class ShandongVillageGenerator {
 
     @SubscribeEvent
     public static void onServerTick(ServerTickEvent.Post event) {
+        if (suppressGeneration) {
+            return;
+        }
         if (++ticks % CHECK_INTERVAL != 0) {
             return;
         }

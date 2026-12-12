@@ -5,13 +5,17 @@ import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import dev.breezes.settlements.application.ai.modeldialogue.mock.MockBlueprintLibrary;
 import dev.breezes.settlements.application.ai.modeldialogue.parse.BlueprintParser;
+import dev.breezes.settlements.application.settlement.generation.ShandongVillageGenerator;
 import dev.breezes.settlements.bootstrap.registry.entities.EntityRegistry;
 import dev.breezes.settlements.compat.create.build.BuildPlan;
+import dev.breezes.settlements.compat.create.build.DemoStructures;
 import dev.breezes.settlements.compat.create.build.ShandongHousePlan;
 import dev.breezes.settlements.infrastructure.minecraft.entities.transit.BusEntity;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -20,6 +24,7 @@ import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.npc.Villager;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
@@ -69,6 +74,20 @@ public final class SettlementScaleDemo {
     /** 当前施工点：村民围在它外圈，而不是挤进建筑内部被墙挡住。 */
     private static BlockPos buildCenter = null;
 
+    /** 飞艇「涂胶→物理组装→挖组装器」演出状态机。 */
+    private enum AirshipStage { IDLE, BUILDING, GLUING, ASSEMBLING, REMOVING }
+    private static AirshipStage airStage = AirshipStage.IDLE;
+    private static ServerLevel airshipLevel = null;
+    private static BlockPos airshipCenter = null;
+    private static BlockPos assemblerPos = null;
+    private static long stageDeadline = 0L;
+    /** 演出阶段村民手中显示的物品（覆盖逐格搭建的方块）。 */
+    private static ItemStack stageHeldItem = null;
+
+    /** 铁路铺设演示：村民沿铁轨末端跟随施工，铺完广播贯通提示。 */
+    private static boolean railMode = false;
+    private static boolean railAnnounced = false;
+
     private record Placement(ServerLevel level, BlockPos pos, BlockState state) {
     }
 
@@ -93,6 +112,10 @@ public final class SettlementScaleDemo {
                 .then(Commands.literal("yard").executes(SettlementScaleDemo::runYard))
                 .then(Commands.literal("town").executes(SettlementScaleDemo::runTown))
                 .then(Commands.literal("city").executes(SettlementScaleDemo::runCity))
+                .then(Commands.literal("station").executes(SettlementScaleDemo::runStation))
+                .then(Commands.literal("airship").executes(SettlementScaleDemo::runAirship))
+                .then(Commands.literal("show").executes(SettlementScaleDemo::runAirshipShow))
+                .then(Commands.literal("railway").executes(SettlementScaleDemo::runRailway))
                 .then(Commands.literal("status").executes(ctx -> {
                     ctx.getSource().sendSuccess(() -> Component.literal(
                             "[scaledemo] 待搭建方块: " + PENDING.size() + "，施工村民: " + BUILDERS.size()), false);
@@ -115,6 +138,20 @@ public final class SettlementScaleDemo {
         if (last != null) {
             updateBuilders(last);
         }
+        // 飞艇演出状态机：搭建完成 → 涂胶 → 物理组装 → 挖掉组装器
+        tickAirshipShow(event.getServer().getTickCount());
+        // 铁路：铁轨铺完（队列空）→ 广播贯通提示
+        tickRailway();
+    }
+
+    /** 铁路铺设完成检测：队列清空后只广播一次「两村贯通」。 */
+    private static void tickRailway() {
+        if (!railMode || railAnnounced || !PENDING.isEmpty()) {
+            return;
+        }
+        railAnnounced = true;
+        railMode = false;
+        broadcast("[scaledemo] ④ 铁轨贯通：起点村 ↔ 终点村，两座村庄由机械动力铁路连成一线");
     }
 
     // ===================== 贴地：真实地形高度 =====================
@@ -260,6 +297,242 @@ public final class SettlementScaleDemo {
         return ok(ctx, "[scaledemo] 全城拆除重建 → 城市砖瓦街区：" + PENDING.size() + " 格");
     }
 
+    /** 近景实拍：机械动力火车站，村民逐格搭建看得清。 */
+    private static int runStation(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        ServerLevel level = player.serverLevel();
+        BlockPos center = groundCenter(level, player.blockPosition());
+        blocksPerTick = 4;
+        buildCenter = new BlockPos(center.getX(), center.getY(), center.getZ());
+        enqueueDemolish(level, center, 14, DEMOLISH_TOP);
+        BuildPlan plan = DemoStructures.station();
+        enqueuePlan(level, center, plan, 0, -2, 1);
+        ensureBuilders(level, center);
+        return ok(ctx, "[scaledemo] 机械动力火车站：村民逐格搭建 " + PENDING.size() + " 格");
+    }
+
+    /** 近景实拍：机械动力飞艇，村民逐格搭建看得清。 */
+    private static int runAirship(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        ServerLevel level = player.serverLevel();
+        BlockPos center = groundCenter(level, player.blockPosition());
+        blocksPerTick = 6;
+        buildCenter = new BlockPos(center.getX(), center.getY(), center.getZ());
+        enqueueDemolish(level, center, 10, DEMOLISH_TOP + 6);
+        // 飞艇吊舱底在 center.y+1，气囊悬至 ~center.y+21，抬高清场高度
+        BuildPlan plan = DemoStructures.airship();
+        enqueuePlan(level, center, plan, 0, 0, 1);
+        ensureBuilders(level, center);
+        return ok(ctx, "[scaledemo] 机械动力飞艇：村民逐格搭建 " + PENDING.size() + " 格");
+    }
+
+    /**
+     * 完整飞艇演出：逐格搭建 → 村民手持强力胶涂胶 → 放物理组装器 →
+     * 调用 Sable 物理组装（/sable assemble connected）→ 挖掉物理组装器。
+     */
+    private static int runAirshipShow(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        ServerLevel level = player.serverLevel();
+        BlockPos center = groundCenter(level, player.blockPosition());
+        blocksPerTick = 8;
+        buildCenter = new BlockPos(center.getX(), center.getY(), center.getZ());
+        airshipLevel = level;
+        airshipCenter = new BlockPos(center.getX(), center.getY(), center.getZ());
+        // 物理组装器放在飞艇旁一格（吊舱右前角），组装后挖掉
+        assemblerPos = new BlockPos(center.getX() + 6, center.getY() + 1, center.getZ() + 4);
+        stageHeldItem = null;
+
+        enqueueDemolish(level, center, 10, DEMOLISH_TOP + 6);
+        BuildPlan plan = DemoStructures.airship();
+        enqueuePlan(level, center, plan, 0, 0, 1);
+        ensureBuilders(level, center);
+
+        airStage = AirshipStage.BUILDING;
+        stageDeadline = 0L; // 搭建阶段由队列空触发切换
+        return ok(ctx, "[scaledemo] 飞艇演出开始：搭结构→涂胶→物理组装→挖组装器，共 " + PENDING.size() + " 格");
+    }
+
+    /**
+     * 机械动力铁路演示：起点村 → 长铁轨 → 终点村，村民沿铁轨末端逐格铺设。
+     * 铁轨用 Create 的 track/track_station 方块，一格格向远方村庄延伸；
+     * 铺设顺序按 z 从大到小（起点村在 +Z），保证视觉上「从近处铺向远处」。
+     */
+    private static int runRailway(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        ServerLevel level = player.serverLevel();
+        BlockPos center = groundCenter(level, player.blockPosition());
+        // 抑制世界生成钩子 + 清空残留队列：避免整村重建方块混入铁路演出
+        ShandongVillageGenerator.suppressGeneration = true;
+        PENDING.clear();
+        blocksPerTick = 2;
+        buildCenter = new BlockPos(center.getX(), center.getY(), center.getZ());
+        // 与飞艇演出互斥：清掉飞艇状态机，避免抢村民手持物品
+        airStage = AirshipStage.IDLE;
+        airshipLevel = null;
+        stageHeldItem = null;
+        railMode = true;
+        railAnnounced = false;
+        airshipLevel = level; // 复用 broadcast 的 level
+
+        // 清场：铁路沿 -Z 延伸 73 格，清出一个长条走廊 + 两端村庄广场
+        clearRailwayCorridor(level, center);
+
+        BuildPlan plan = DemoStructures.railway();
+        // 按 y 升序 + z 降序：地板先落，铁轨从起点村(+Z)向终点村(-Z)逐格延伸
+        List<BuildPlan.PlaceEntry> entries = new ArrayList<>(plan.entries());
+        entries.sort(Comparator
+                .comparingInt((BuildPlan.PlaceEntry e) -> e.offset().getY())
+                .thenComparing(Comparator.comparingInt((BuildPlan.PlaceEntry e) -> e.offset().getZ()).reversed()));
+        BlockPos origin = center.offset(0, 1, 0);
+        for (BuildPlan.PlaceEntry entry : entries) {
+            PENDING.add(new Placement(level, entry.toWorld(origin), entry.state()));
+        }
+        ensureBuilders(level, center);
+
+        broadcast("[scaledemo] ① 机械动力铁路开工：起点村 → 终点村，村民沿铁轨逐格铺设");
+        return ok(ctx, "[scaledemo] 机械动力铁路：村民铺设 " + PENDING.size() + " 格，连接两座村庄");
+    }
+
+    /**
+     * 同步清出铁路走廊（命令执行瞬间完成，不进逐格铺设队列）：
+     * 宽度覆盖镜头视野（左右各 26 格），把场地里原有的村庄道路/民房一并挖掉，
+     * 保证录像里只见「一条铁路从起点村铺向终点村」。只挖地形顶层之上的方块。
+     */
+    private static void clearRailwayCorridor(ServerLevel level, BlockPos center) {
+        BlockState air = Blocks.AIR.defaultBlockState();
+        for (int z = -80; z <= 16; z++) {
+            int halfW = 26;
+            for (int dx = -halfW; dx <= halfW; dx++) {
+                for (int dy = 1; dy <= 7; dy++) {
+                    BlockPos pos = center.offset(dx, dy, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 3);
+                    }
+                }
+            }
+        }
+    }
+
+    /** 演出状态机推进：每 tick 检查阶段条件。 */
+    private static void tickAirshipShow(long tick) {
+        if (airStage == AirshipStage.IDLE || airshipLevel == null || airshipCenter == null) {
+            return;
+        }
+        try {
+            switch (airStage) {
+                case BUILDING -> {
+                    // 结构全部落地后，进入涂胶阶段（村民手持强力胶挥臂 4 秒）
+                    if (PENDING.isEmpty()) {
+                        airStage = AirshipStage.GLUING;
+                        stageDeadline = tick + 80L;
+                        stageHeldItem = superGlueStack();
+                        broadcast("[scaledemo] ① 村民手持【强力胶】涂胶，准备胶合整艘飞艇");
+                    }
+                }
+                case GLUING -> {
+                    showHeld(stageHeldItem);
+                    if (tick >= stageDeadline) {
+                        airStage = AirshipStage.ASSEMBLING;
+                        stageDeadline = tick + 40L;
+                        stageHeldItem = pistonStack();
+                        broadcast("[scaledemo] ② 村民装上【物理组装器】，调用 Sable 物理组装");
+                    }
+                }
+                case ASSEMBLING -> {
+                    showHeld(stageHeldItem);
+                    // 放物理组装器方块（仅第 1 tick 放置），到时间触发 assemble
+                    if (tick == stageDeadline - 39L) {
+                        airshipLevel.setBlock(assemblerPos, Blocks.PISTON.defaultBlockState(), 3);
+                    }
+                    if (tick >= stageDeadline) {
+                        // 真实调用 Sable：把飞艇组装为物理子关卡
+                        assembleAirship();
+                        airStage = AirshipStage.REMOVING;
+                        stageDeadline = tick + 30L;
+                        broadcast("[scaledemo] ③ 飞艇已物理组装 → 村民挖掉【物理组装器】");
+                    }
+                }
+                case REMOVING -> {
+                    // 挖掉物理组装器（活塞）
+                    airshipLevel.setBlock(assemblerPos, Blocks.AIR.defaultBlockState(), 3);
+                    stageHeldItem = null;
+                    if (tick >= stageDeadline) {
+                        airStage = AirshipStage.IDLE;
+                        broadcast("[scaledemo] ④ 完成：飞艇物理化，组装器已移除");
+                    }
+                }
+                default -> {
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("[settlements] 飞艇演出阶段异常: " + t);
+            airStage = AirshipStage.IDLE;
+        }
+    }
+
+    /** 让施工村民统一手持某物品（演出用）。 */
+    private static void showHeld(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) {
+            return;
+        }
+        for (Builder b : BUILDERS) {
+            try {
+                b.villager.setItemSlot(EquipmentSlot.MAINHAND, stack);
+                b.villager.swing(InteractionHand.MAIN_HAND, true);
+                b.held.getSlot(0).set(stack);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** create:super_glue（强力胶）物品栈，缺失回退粘液球。 */
+    private static ItemStack superGlueStack() {
+        try {
+            Item item = BuiltInRegistries.ITEM.get(ResourceLocation.fromNamespaceAndPath("create", "super_glue"));
+            if (item != null && item != Items.AIR) {
+                return new ItemStack(item);
+            }
+        } catch (Throwable ignored) {
+        }
+        return new ItemStack(Items.SLIME_BALL);
+    }
+
+    /** 物理组装器演出方块的手持表现（活塞代表组装器）。 */
+    private static ItemStack pistonStack() {
+        return new ItemStack(Blocks.PISTON);
+    }
+
+    /** 调用 Sable 命令把飞艇组装为物理子关卡。 */
+    private static void assembleAirship() {
+        if (airshipLevel == null || airshipCenter == null) {
+            return;
+        }
+        try {
+            var server = airshipLevel.getServer();
+            // 用 area（区域）方式组装：不依赖强力胶实体标记，直接把整艘飞艇变成物理子关卡。
+            // 飞艇范围相对 origin(center.y+1)：x±9、y -1..+19、z±6。
+            int cx = airshipCenter.getX(), cz = airshipCenter.getZ(), gy = airshipCenter.getY();
+            var cmd = "sable assemble area "
+                    + (cx - 9) + " " + gy + " " + (cz - 6) + " "
+                    + (cx + 9) + " " + (gy + 19) + " " + (cz + 6);
+            server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), cmd);
+            System.out.println("[settlements] 飞艇物理组装命令已执行: " + cmd);
+        } catch (Throwable t) {
+            System.out.println("[settlements] 物理组装命令失败（演出继续）: " + t);
+        }
+    }
+
+    /** 向全员广播阶段提示（字幕由录制脚本压，这里只是游戏内反馈）。 */
+    private static void broadcast(String msg) {
+        if (airshipLevel == null) {
+            return;
+        }
+        try {
+            airshipLevel.getServer().getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static int ok(CommandContext<CommandSourceStack> ctx, String msg) {
         ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
         return Command.SINGLE_SUCCESS;
@@ -389,16 +662,20 @@ public final class SettlementScaleDemo {
                 return;
             }
             int n = BUILDERS.size();
-            BlockPos site = buildCenter != null ? buildCenter : last.pos();
+            // 铁路模式：村民跟着铁轨末端走（last.pos），视觉上「铺着铁轨向远方推进」；
+            // 其它建造模式：固定围在施工点外圈，不被院墙/房屋挡住。
+            BlockPos site = railMode ? last.pos() : (buildCenter != null ? buildCenter : last.pos());
             // 用缓存的施工点地形高度（不再每 tick 重采样，避免采到挖空的坑而偏低）
             // 地板层 = center.y+1，村民站地板之上 = center.y+2
-            int baseY = (buildCenter != null ? buildCenter.getY() : site.getY()) + 2;
+            int baseY = railMode
+                    ? last.pos().getY() + 1
+                    : (buildCenter != null ? buildCenter.getY() : site.getY()) + 2;
             for (int i = 0; i < n; i++) {
                 Builder b = BUILDERS.get(i);
-                // 固定站在施工点外圈（院落外的开阔道路上），不被院墙/房屋挡住
                 double a = i * 2 * Math.PI / n;
-                double x = site.getX() + Math.cos(a) * 9 + 0.5;
-                double z = site.getZ() + Math.sin(a) * 9 + 0.5;
+                double radius = railMode ? 2.4 : 9.0;
+                double x = site.getX() + Math.cos(a) * radius + 0.5;
+                double z = site.getZ() + Math.sin(a) * radius + 0.5;
                 double y = baseY;
                 b.villager.setPos(x, y, z);
                 b.villager.setItemSlot(EquipmentSlot.MAINHAND, stack);
