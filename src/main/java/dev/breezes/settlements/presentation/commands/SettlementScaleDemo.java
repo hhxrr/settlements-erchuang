@@ -84,6 +84,21 @@ public final class SettlementScaleDemo {
     /** 演出阶段村民手中显示的物品（覆盖逐格搭建的方块）。 */
     private static ItemStack stageHeldItem = null;
 
+    /** 村民开飞艇：搭艇→登艇→点火升空→巡航。飞艇整体用程序化搬运实现「飞行」。 */
+    private enum FlyStage { IDLE, BUILDING, BOARDING, LIFTING, CRUISING, LANDED }
+    private static FlyStage flyStage = FlyStage.IDLE;
+    private static ServerLevel flyLevel = null;
+    /** 飞艇原点（甲板层，= center.y+1）；方块世界坐标 = shipBase + rel + (dx,dy,0)。 */
+    private static BlockPos shipBase = null;
+    private record ShipBlock(BlockPos rel, BlockState state) {}
+    private static final List<ShipBlock> SHIP_BLOCKS = new ArrayList<>();
+    private static int flyOffsetX = 0;
+    private static int flyOffsetY = 0;
+    private static long flyNextMove = 0L;
+    private static long flyDeadline = 0L;
+    private static int flyLiftTarget = 0;
+    private static int flyCruiseTarget = 0;
+
     /** 铁路铺设演示：村民沿铁轨末端跟随施工，铺完广播贯通提示。 */
     private static boolean railMode = false;
     private static boolean railAnnounced = false;
@@ -115,6 +130,7 @@ public final class SettlementScaleDemo {
                 .then(Commands.literal("station").executes(SettlementScaleDemo::runStation))
                 .then(Commands.literal("airship").executes(SettlementScaleDemo::runAirship))
                 .then(Commands.literal("show").executes(SettlementScaleDemo::runAirshipShow))
+                .then(Commands.literal("fly").executes(SettlementScaleDemo::runFly))
                 .then(Commands.literal("railway").executes(SettlementScaleDemo::runRailway))
                 .then(Commands.literal("status").executes(ctx -> {
                     ctx.getSource().sendSuccess(() -> Component.literal(
@@ -140,6 +156,8 @@ public final class SettlementScaleDemo {
         }
         // 飞艇演出状态机：搭建完成 → 涂胶 → 物理组装 → 挖掉组装器
         tickAirshipShow(event.getServer().getTickCount());
+        // 村民开飞艇：登艇 → 点火 → 升空 → 巡航
+        tickFly(event.getServer().getTickCount());
         // 铁路：铁轨铺完（队列空）→ 广播贯通提示
         tickRailway();
     }
@@ -353,6 +371,167 @@ public final class SettlementScaleDemo {
     }
 
     /**
+     * 村民开飞艇：搭艇 → 村民登艇握红石拉杆 → 点火 → 飞艇整体升空 → 沿船首方向巡航。
+     * 飞艇用程序化搬运（逐格 setBlock）实现飞行，驾驶员村民随吊舱同步移动，
+     * 其余村民留在起飞点地面挥手送行。真实物理驾驶 AI 不稳定，动画可控且逐格可见。
+     */
+    private static int runFly(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer player = ctx.getSource().getPlayerOrException();
+        ServerLevel level = player.serverLevel();
+        // 抑制世界生成 + 清残留队列：保证飞行镜头干净
+        ShandongVillageGenerator.suppressGeneration = true;
+        PENDING.clear();
+        // 与其它演出互斥
+        airStage = AirshipStage.IDLE;
+        railMode = false;
+        stageHeldItem = null;
+
+        BlockPos center = groundCenter(level, player.blockPosition());
+        blocksPerTick = 8;
+        buildCenter = new BlockPos(center.getX(), center.getY(), center.getZ());
+        flyLevel = level;
+        shipBase = center.offset(0, 1, 0); // 与 enqueuePlan(oy=1) 一致
+        flyOffsetX = 0;
+        flyOffsetY = 0;
+        SHIP_BLOCKS.clear();
+
+        enqueueDemolish(level, center, 10, DEMOLISH_TOP + 6);
+        BuildPlan plan = DemoStructures.airship();
+        for (BuildPlan.PlaceEntry entry : plan.entries()) {
+            SHIP_BLOCKS.add(new ShipBlock(entry.offset().immutable(), entry.state()));
+        }
+        enqueuePlan(level, center, plan, 0, 0, 1);
+        ensureBuilders(level, center);
+
+        flyStage = FlyStage.BUILDING;
+        return ok(ctx, "[scaledemo] 村民开飞艇：搭艇→登艇→点火升空→巡航，共 " + PENDING.size() + " 格");
+    }
+
+    /** 村民开飞艇状态机推进。 */
+    private static void tickFly(long tick) {
+        if (flyStage == FlyStage.IDLE || flyLevel == null || shipBase == null) {
+            return;
+        }
+        try {
+            switch (flyStage) {
+                case BUILDING -> {
+                    if (PENDING.isEmpty()) {
+                        flyStage = FlyStage.BOARDING;
+                        flyDeadline = tick + 100L; // 登艇展示 5 秒
+                        System.out.println("[fly] BUILDING->BOARDING @tick=" + tick);
+                        broadcast("[scaledemo] ① 村民登艇：驾驶员握住红石拉杆，其余村民地面送行");
+                    }
+                }
+                case BOARDING -> {
+                    showPilots();
+                    if (tick >= flyDeadline) {
+                        flyStage = FlyStage.LIFTING;
+                        flyNextMove = tick;
+                        flyLiftTarget = 18;
+                        System.out.println("[fly] BOARDING->LIFTING @tick=" + tick);
+                        broadcast("[scaledemo] ② 点火！燃烧室加热，飞艇缓缓升空");
+                    }
+                }
+                case LIFTING -> {
+                    showPilots();
+                    if (tick >= flyNextMove && flyOffsetY < flyLiftTarget) {
+                        moveShip(0, 1);
+                        flyNextMove = tick + 6L; // 每 6 tick 升 1 格（升空约 5.4 秒）
+                    }
+                    if (flyOffsetY >= flyLiftTarget) {
+                        flyStage = FlyStage.CRUISING;
+                        flyNextMove = tick;
+                        flyCruiseTarget = 16;
+                        System.out.println("[fly] LIFTING->CRUISING @tick=" + tick + " offsetY=" + flyOffsetY);
+                        broadcast("[scaledemo] ③ 巡航：飞艇沿船首方向飞向远方");
+                    }
+                }
+                case CRUISING -> {
+                    showPilots();
+                    if (tick >= flyNextMove && flyOffsetX < flyCruiseTarget) {
+                        moveShip(1, 0);
+                        flyNextMove = tick + 5L; // 每 5 tick 前进 1 格（巡航约 4 秒）
+                    }
+                    if (flyOffsetX >= flyCruiseTarget) {
+                        flyStage = FlyStage.LANDED;
+                        broadcast("[scaledemo] ④ 完成：村民驾驶飞艇升空巡航成功");
+                    }
+                }
+                case LANDED -> showPilots(); // 悬停，驾驶员继续握杆
+                default -> {
+                }
+            }
+        } catch (Throwable t) {
+            System.out.println("[settlements] 村民开飞艇演出异常: " + t);
+        }
+    }
+
+    /** 摆放驾驶员（前 2 名村民，站吊舱甲板握拉杆随飞艇移动）与地面送行村民。 */
+    private static void showPilots() {
+        if (flyLevel == null || shipBase == null || BUILDERS.isEmpty()) {
+            return;
+        }
+        try {
+            ItemStack lever = new ItemStack(Items.LEVER);
+            int n = BUILDERS.size();
+            for (int i = 0; i < n; i++) {
+                Builder b = BUILDERS.get(i);
+                double wx;
+                double wy;
+                double wz;
+                if (i < 2) {
+                    // 驾驶员：吊舱甲板 +z 侧（斜侧机位可见），随飞艇平移
+                    int sx = (i == 0) ? 0 : 1;
+                    wx = shipBase.getX() + flyOffsetX + sx + 0.5;
+                    wy = shipBase.getY() + flyOffsetY + 1;
+                    wz = shipBase.getZ() + 1 + 0.5;
+                    b.villager.setItemSlot(EquipmentSlot.MAINHAND, lever);
+                    b.held.getSlot(0).set(lever);
+                    b.held.setPos(wx + 0.35, wy + 1.15, wz + 0.35);
+                    b.villager.getLookControl().setLookAt(
+                            shipBase.getX() + flyOffsetX + 12, wy + 1, wz);
+                } else {
+                    // 送行村民：起飞点地面外圈，面向飞艇
+                    double a = (i - 2) * 2 * Math.PI / Math.max(1, n - 2);
+                    wx = shipBase.getX() + Math.cos(a) * 11 + 0.5;
+                    wy = shipBase.getY() - 1;
+                    wz = shipBase.getZ() + Math.sin(a) * 11 + 0.5;
+                    b.villager.getLookControl().setLookAt(
+                            shipBase.getX() + flyOffsetX, shipBase.getY() + flyOffsetY + 2,
+                            shipBase.getZ());
+                }
+                b.villager.setPos(wx, wy, wz);
+                b.villager.swing(InteractionHand.MAIN_HAND, true);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 整艘飞艇平移 (dx,dy)：先清旧位置，再在新位置按原方状态放置。 */
+    private static void moveShip(int dx, int dy) {
+        if (flyLevel == null || shipBase == null) {
+            return;
+        }
+        BlockState air = Blocks.AIR.defaultBlockState();
+        for (ShipBlock sb : SHIP_BLOCKS) {
+            BlockPos old = shipBase.offset(sb.rel().getX() + flyOffsetX,
+                    sb.rel().getY() + flyOffsetY, sb.rel().getZ());
+            flyLevel.setBlock(old, air, 3);
+        }
+        flyOffsetX += dx;
+        flyOffsetY += dy;
+        if (flyOffsetY % 3 == 0 || flyOffsetX % 4 == 0) {
+            System.out.println("[fly] moveShip dx=" + dx + " dy=" + dy
+                    + " -> offX=" + flyOffsetX + " offY=" + flyOffsetY + " blocks=" + SHIP_BLOCKS.size());
+        }
+        for (ShipBlock sb : SHIP_BLOCKS) {
+            BlockPos now = shipBase.offset(sb.rel().getX() + flyOffsetX,
+                    sb.rel().getY() + flyOffsetY, sb.rel().getZ());
+            flyLevel.setBlock(now, sb.state(), 3);
+        }
+    }
+
+    /**
      * 机械动力铁路演示：起点村 → 长铁轨 → 终点村，村民沿铁轨末端逐格铺设。
      * 铁轨用 Create 的 track/track_station 方块，一格格向远方村庄延伸；
      * 铺设顺序按 z 从大到小（起点村在 +Z），保证视觉上「从近处铺向远处」。
@@ -524,11 +703,12 @@ public final class SettlementScaleDemo {
 
     /** 向全员广播阶段提示（字幕由录制脚本压，这里只是游戏内反馈）。 */
     private static void broadcast(String msg) {
-        if (airshipLevel == null) {
+        ServerLevel lv = (flyStage != FlyStage.IDLE && flyLevel != null) ? flyLevel : airshipLevel;
+        if (lv == null) {
             return;
         }
         try {
-            airshipLevel.getServer().getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
+            lv.getServer().getPlayerList().broadcastSystemMessage(Component.literal(msg), false);
         } catch (Throwable ignored) {
         }
     }
